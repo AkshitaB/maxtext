@@ -1472,6 +1472,17 @@ class MoEGeneral(BaseModel):
   )
   olmo_ppl_eval_eos_token_id: int = Field(100257, description="olmo_ppl_eval: EOS ending each document.")
   olmo_ppl_eval_pad_token_id: int = Field(100277, description="olmo_ppl_eval: padding token.")
+  olmo_ppl_eval_row_layouts: list[str] = Field(
+      default_factory=list,
+      description=(
+          "olmo_ppl_eval: extra sets per eval set, each a plain mean next-token CE over the target document's"
+          " predictions (eval/lm/<set>-validation/<layout>/CE loss): 'rowstart' (the document, cut to half the"
+          " sequence, at offset 0), 'midrow' (the same cut document after a half-sequence filler document of the"
+          " same set), 'continuation' (tokens [L/2, L) of documents longer than L, at offset 0 with no document"
+          " start). The frozen EMo sampler (oe-planning#142) gave every row-start segment one pool size. Not"
+          " with olmo_ppl_eval_modularity_fractions. Empty: off."
+      ),
+  )
   olmo_ppl_eval_position_buckets: list[int] = Field(
       default_factory=list,
       description=(

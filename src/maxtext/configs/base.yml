@@ -346,6 +346,9 @@ olmo_ppl_eval_pad_token_id: 100277
 # Per-position CE buckets (ascending edges; [] = off), one eval pass per EMO pool size in olmo_ppl_eval_emo_pools
 # ([] = emo_eval_document_expert_pool only), and an eval-only mode that restores, evaluates once and exits.
 olmo_ppl_eval_position_buckets: []
+# olmo_ppl_eval_row_layouts: also score documents placed at the start of a row, after a filler document, and as the
+# continuation of a long document at a row start (oe-planning#142). Empty: off.
+olmo_ppl_eval_row_layouts: []
 olmo_ppl_eval_emo_pools: []
 olmo_ppl_eval_only: false
 # Modularity eval (olmo_ppl_eval_only): calibrate per-set keep-sets on a share of each set's documents, then score

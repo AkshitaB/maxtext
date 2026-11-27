@@ -79,6 +79,75 @@ def build_rows(docs: list[np.ndarray], seq_len: int, pad_token_id: int) -> dict[
   }
 
 
+ROW_LAYOUTS = ("rowstart", "midrow", "continuation")
+
+
+def build_layout_rows(
+    targets: list[np.ndarray], fillers: list[np.ndarray] | None, seq_len: int, pad_token_id: int
+) -> dict[str, np.ndarray]:
+  """Rows holding one target segment each, scored alone; with ``fillers``, the target follows its filler.
+
+  Each target and filler is at most ``seq_len // 2`` tokens. A filler takes segment 1 and the target segment 2, so the
+  EMo pools see the target start a new document mid-row; without a filler the target is segment 1 at offset 0.
+  Positions count from 0 within each segment. Only the target's next-token predictions carry weight.
+  """
+  n = len(targets)
+  inputs = np.full((n, seq_len), pad_token_id, dtype=np.int32)
+  positions = np.zeros((n, seq_len), dtype=np.int32)
+  segments = np.zeros((n, seq_len), dtype=np.int32)
+  scored = np.zeros((n, seq_len), dtype=np.int32)
+  for i, t in enumerate(targets):
+    offset = 0
+    if fillers is not None:
+      f = fillers[i]
+      inputs[i, : len(f)] = f
+      positions[i, : len(f)] = np.arange(len(f))
+      segments[i, : len(f)] = 1
+      offset = len(f)
+    inputs[i, offset : offset + len(t)] = t
+    positions[i, offset : offset + len(t)] = np.arange(len(t))
+    segments[i, offset : offset + len(t)] = 2 if fillers is not None else 1
+    scored[i, offset : offset + len(t) - 1] = 1  # position t predicts the target's token t + 1
+  targets_arr = np.full_like(inputs, pad_token_id)
+  targets_arr[:, :-1] = inputs[:, 1:]
+  return {
+      "inputs": inputs,
+      "inputs_position": positions,
+      "inputs_segmentation": segments,
+      "targets": targets_arr,
+      "targets_position": positions,
+      "targets_segmentation": scored,
+  }
+
+
+def layout_segments(
+    whole_docs: list[np.ndarray], seq_len: int, layout: str
+) -> tuple[list[np.ndarray], list[np.ndarray] | None]:
+  """(targets, fillers) for one row layout; documents are whole (untruncated). Half a sequence each.
+
+  'rowstart' and 'midrow' use the same targets (every document of at least 2 tokens, cut to the half); 'midrow'
+  fills each row's first half with the previous document (cyclically), cut or right-padded with its own repetition
+  to exactly the half so every target starts at the same offset. 'continuation' takes tokens [half, 2 * half) of
+  documents longer than a full sequence.
+  """
+  half = seq_len // 2
+  if layout == "continuation":
+    return [d[half : 2 * half] for d in whole_docs if len(d) > seq_len], None
+  targets = [d[:half] for d in whole_docs if len(d) >= 2]
+  if layout == "rowstart":
+    return targets, None
+  if layout == "midrow":
+    if len(targets) < 2:
+      return [], None
+    fillers = []
+    for i in range(len(targets)):
+      f = whole_docs[(i - 1) % len(whole_docs)]
+      f = np.resize(f, half) if len(f) < half else f[:half]
+      fillers.append(f)
+    return targets, fillers
+  raise ValueError(f"unknown olmo_ppl_eval_row_layouts entry {layout!r}; expected one of {ROW_LAYOUTS}")
+
+
 def split_calibration(docs: list[np.ndarray], fraction: float, seed: int) -> tuple[list[np.ndarray], list[np.ndarray]]:
   """Disjoint (calibration, evaluation) documents: a seeded shuffle, at least one of each when there are two."""
   n = len(docs)
@@ -132,9 +201,24 @@ class OlmoPplEval:
     self.sets = []
     # [(label, [batch arrays], real tokens)] when modularity is on
     self.calibration = []
+    self.row_layouts = [str(x) for x in getattr(config, "olmo_ppl_eval_row_layouts", [])]
+    if self.row_layouts and self.modularity_fractions:
+      raise ValueError("olmo_ppl_eval_row_layouts can't be combined with olmo_ppl_eval_modularity_fractions.")
     for name in config.olmo_ppl_eval_sets:
       path = os.path.join(config.olmo_ppl_eval_dir, name, "val", "part-0-00000.npy")
-      docs = split_documents(_read_tokens(path), self.eos, self.seq_len)
+      raw = _read_tokens(path)
+      docs = split_documents(raw, self.eos, self.seq_len)
+      if self.row_layouts:
+        whole = split_documents(raw, self.eos, int(raw.shape[0]) + 1)
+        for layout in self.row_layouts:
+          targets, fillers = layout_segments(whole, self.seq_len, layout)
+          if not targets:
+            max_logging.log(f"olmo_ppl_eval: {name}: no documents for row layout {layout}")
+            continue
+          lbatches = self._layout_batches(targets, fillers)
+          scored = int(sum(int(b["targets_segmentation"].sum()) for b in lbatches))
+          self.sets.append((f"{name}-validation/{layout}", lbatches, scored))
+          max_logging.log(f"olmo_ppl_eval: {name}: row layout {layout}: {len(targets)} segments, {scored} predictions")
       note = ""
       if self.modularity_fractions:
         cal_docs, docs = split_calibration(docs, cal_fraction, cal_seed)
@@ -157,6 +241,19 @@ class OlmoPplEval:
       rows = build_rows(chunk, self.seq_len, self.pad)
       if len(chunk) < self.rows_loaded:
         fill = self.rows_loaded - len(chunk)
+        rows = {k: np.concatenate([v, np.zeros((fill,) + v.shape[1:], v.dtype)]) for k, v in rows.items()}
+      batches.append(rows)
+    return batches
+
+  def _layout_batches(self, targets, fillers) -> list[dict[str, np.ndarray]]:
+    """build_layout_rows batches, padded like _batches."""
+    batches = []
+    for start in range(0, len(targets), self.rows_per_batch):
+      t = targets[start : start + self.rows_per_batch]
+      f = None if fillers is None else fillers[start : start + self.rows_per_batch]
+      rows = build_layout_rows(t, f, self.seq_len, self.pad)
+      if len(t) < self.rows_loaded:
+        fill = self.rows_loaded - len(t)
         rows = {k: np.concatenate([v, np.zeros((fill,) + v.shape[1:], v.dtype)]) for k, v in rows.items()}
       batches.append(rows)
     return batches
