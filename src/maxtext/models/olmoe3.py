@@ -1428,6 +1428,9 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
 
     if rngs is not None and cfg.model_call_mode != "inference" and not _EMO_EVAL_POOLS.get():
       rng = rngs.params() if hasattr(rngs, "params") and callable(getattr(rngs, "params")) else rngs
+      emo_batch_axes = moe.EMO_BATCH_SHARD_AXES.get()
+      if emo_batch_axes:  # emo_resample_per_step: each batch shard draws its own table
+        rng = jax.random.fold_in(rng, jax.lax.axis_index(emo_batch_axes))
       if cfg.emo_document_expert_pool_choices:
         choices = jnp.asarray(cfg.emo_document_expert_pool_choices, dtype=jnp.int32)
         if cfg.emo_document_expert_pool_probs:
@@ -1780,12 +1783,16 @@ class OLMoE3DecoderLayer(nnx.Module):
       latent_in = self.latent_down(ffn_in) if self.moe_block is not None else None
     if self.moe_block is not None:
       # input_ids carries the packed segment ids for the EMo document pools.
-      routed, load_balance_loss, _ = self.moe_block(
-          latent_in,
-          gate_inputs=ffn_in,
-          input_ids=decoder_segment_ids,
-          precomputed_gate_logits=precomputed_gate,
-      )
+      emo_layer_token = moe.EMO_LAYER_IDX.set(self.layer_idx)
+      try:
+        routed, load_balance_loss, _ = self.moe_block(
+            latent_in,
+            gate_inputs=ffn_in,
+            input_ids=decoder_segment_ids,
+            precomputed_gate_logits=precomputed_gate,
+        )
+      finally:
+        moe.EMO_LAYER_IDX.reset(emo_layer_token)
       if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
         # Reference auxiliary loss adds a router z-loss: 1e-5 * mean(logsumexp(router logits)^2).
         z_loss = jnp.mean(jax.scipy.special.logsumexp(router_logits.astype(jnp.float32), axis=-1) ** 2)

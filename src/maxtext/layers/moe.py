@@ -80,6 +80,36 @@ LB_REDUCE_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_lb_reduce_a
 # steps only (olmoe3_router_metrics_interval): a model computes them under lax.cond on it. None computes them always.
 ROUTER_IMBALANCE_ON: contextvars.ContextVar = contextvars.ContextVar("moe_router_imbalance_on", default=None)
 
+# emo_resample_per_step (oe-planning#142). EMO_DRAW_INDEX: a traced int set around a training forward pass, unique per
+# update and micro-batch (step * GA + micro-batch). EMO_LAYER_IDX: the decoder layer being traced; the MoE layers share
+# one RNG stream, so the layer has to enter the key. EMO_BATCH_SHARD_AXES: the mesh axes that split the batch inside the
+# sparse router's shard_map, folded in there so batch shards draw differently. Without these, the router's
+# `rngs.params()` runs inside the shard_map, its counter update is lost, and every update and layer reuses one key.
+EMO_DRAW_INDEX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_draw_index", default=None)
+EMO_LAYER_IDX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_layer_idx", default=None)
+EMO_BATCH_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_emo_batch_shard_axes", default=())
+
+
+def emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
+  """The replicated EMo pool key for this layer and draw, and the mesh axes that split the batch; (rngs, ()) when off."""
+  draw = EMO_DRAW_INDEX.get()
+  layer = EMO_LAYER_IDX.get()
+  if draw is None or rngs is None or forced_routed_experts is not None or not hasattr(rngs, "params"):
+    return rngs, ()
+  if layer is None:
+    raise ValueError("emo_resample_per_step: the MoE layer was traced without EMO_LAYER_IDX set.")
+  batch_axes = ()
+  if gate_logits_pspec is not None and gate_logits_pspec[0] is not None:
+    batch_axes = tuple(ax for ax in mesh_axes_for_dim(gate_logits_pspec[0]) if mesh.shape[ax] > 1)
+  key = rngs.params.key[...]
+  # unsafe_rbg's fold_in combines by XOR, so different (layer, draw, shard) tuples could collide; rbg keeps the same
+  # four seed words and derives keys with Threefry.
+  if key.dtype == jax.random.key_dtype("unsafe_rbg"):
+    key = jax.random.wrap_key_data(jax.random.key_data(key), impl="rbg")
+  key = jax.random.fold_in(key, 0x454D4F)  # "EMO": apart from the parameter-init draws of the same stream
+  key = jax.random.fold_in(jax.random.fold_in(key, layer), draw)
+  return key, batch_axes
+
 
 set_xla_metadata = xla_metadata.set_xla_metadata
 
@@ -4877,6 +4907,8 @@ class RoutedMoE(nnx.Module):
       # `in_specs`, and the scale is declared "exp" -> the expert axis.
       per_expert_scale = self._maybe_shard_with_pspec(per_expert_scale, P())
 
+    routing_rng, emo_batch_axes = emo_routing_rng(self.rngs, self.mesh, gate_logits_pspec, forced_routed_experts)
+    emo_batch_token = EMO_BATCH_SHARD_AXES.set(emo_batch_axes)
     lb_axes_token = LB_REDUCE_AXES.set(overflow_mesh_axes)
     try:
       route_and_compute_outputs = sparse_matmul_route_and_compute(
@@ -4890,12 +4922,13 @@ class RoutedMoE(nnx.Module):
           w1_bias,
           wo_bias,
           input_ids,
-          self.rngs,
+          routing_rng,
           forced_routed_experts,
           per_expert_scale,
       )
     finally:
       LB_REDUCE_AXES.reset(lb_axes_token)
+      EMO_BATCH_SHARD_AXES.reset(emo_batch_token)
     output, lb_loss, bias_updates, has_overflow, took_fallback, required_rbf = route_and_compute_outputs[:6]
     max_load_ratio = route_and_compute_outputs[6] if log_max_load_ratio else None
     if use_megatron_seq_aux_loss:
