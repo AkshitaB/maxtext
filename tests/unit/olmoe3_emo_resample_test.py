@@ -202,11 +202,12 @@ class TrainStepDrawIndexTest(unittest.TestCase):
 
 
 class SparseLayerRoutingTest(unittest.TestCase):
-  """The sparse decoder layer (EP 4): routing follows the draw index and the layer when on, and is frozen when off."""
+  """The sparse decoder layer (DP 4; XLA:CPU has no ragged all-to-all for EP > 1): routing follows the draw index and
+  the layer when on, and is frozen when off."""
 
   @classmethod
   def setUpClass(cls):
-    cls.cfg = _config(("sparse_matmul=True", "ici_expert_parallelism=4", "ici_fsdp_parallelism=1", "per_device_batch_size=2"))
+    cls.cfg = _config(("sparse_matmul=True", "ici_data_parallelism=4", "ici_fsdp_parallelism=1", "per_device_batch_size=2"))
     cls.mesh = Mesh(maxtext_utils.create_device_mesh(cls.cfg), cls.cfg.mesh_axes)
     with cls.mesh:
       cls.layers = {
