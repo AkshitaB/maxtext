@@ -621,6 +621,10 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if getattr(config, "olmoe3_router_metrics", False) and getattr(config, "olmoe3_router_metrics_interval", 0) > 0:
     router_imbalance_on = state.optimizer.step.get_value() % config.olmoe3_router_metrics_interval == 0
   router_imbalance_token = moe.ROUTER_IMBALANCE_ON.set(router_imbalance_on)
+  # emo_resample_per_step: the EMo pool draws key on the optimizer step (restored from the checkpoint on resume, and
+  # advanced on skipped updates too); gradient accumulation turns it into step * GA + micro-batch.
+  emo_draw = state.optimizer.step.get_value().astype(jnp.int32) if getattr(config, "emo_resample_per_step", False) else None
+  emo_draw_token = moe.EMO_DRAW_INDEX.set(emo_draw)
 
   # --- Gradient computation ---
   if config.gradient_accumulation_steps > 1:
@@ -709,6 +713,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       loss = loss / divisor
 
   moe.ROUTER_IMBALANCE_ON.reset(router_imbalance_token)
+  moe.EMO_DRAW_INDEX.reset(emo_draw_token)
   raw_grads = jax.tree_util.tree_map(
       lambda x: x.astype(config.grad_dtype) if x.dtype == jnp.float32 else x,
       raw_grads,
