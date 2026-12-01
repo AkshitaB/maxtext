@@ -90,8 +90,12 @@ EMO_LAYER_IDX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_layer_id
 EMO_BATCH_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_emo_batch_shard_axes", default=())
 
 
-def emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
-  """The replicated EMo pool key for this layer and draw, and the mesh axes that split the batch; (rngs, ()) when off."""
+def emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts, shared_across_layers=False):
+  """The replicated EMo pool key for this layer and draw, and the mesh axes that split the batch; (rngs, ()) when off.
+
+  ``shared_across_layers`` (emo_resample_shared_across_layers) leaves the layer out of the key, so every MoE layer
+  draws the same pool size for a document, as the frozen sampler does, but redrawn every update and micro-batch.
+  """
   draw = EMO_DRAW_INDEX.get()
   layer = EMO_LAYER_IDX.get()
   if draw is None or rngs is None or forced_routed_experts is not None or not hasattr(rngs, "params"):
@@ -107,7 +111,7 @@ def emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts):
   if key.dtype == jax.random.key_dtype("unsafe_rbg"):
     key = jax.random.wrap_key_data(jax.random.key_data(key), impl="rbg")
   key = jax.random.fold_in(key, 0x454D4F)  # "EMO": apart from the parameter-init draws of the same stream
-  key = jax.random.fold_in(jax.random.fold_in(key, layer), draw)
+  key = jax.random.fold_in(jax.random.fold_in(key, 0 if shared_across_layers else layer), draw)
   return key, batch_axes
 
 
@@ -4907,7 +4911,13 @@ class RoutedMoE(nnx.Module):
       # `in_specs`, and the scale is declared "exp" -> the expert axis.
       per_expert_scale = self._maybe_shard_with_pspec(per_expert_scale, P())
 
-    routing_rng, emo_batch_axes = emo_routing_rng(self.rngs, self.mesh, gate_logits_pspec, forced_routed_experts)
+    routing_rng, emo_batch_axes = emo_routing_rng(
+        self.rngs,
+        self.mesh,
+        gate_logits_pspec,
+        forced_routed_experts,
+        shared_across_layers=getattr(self.config, "emo_resample_shared_across_layers", False),
+    )
     emo_batch_token = EMO_BATCH_SHARD_AXES.set(emo_batch_axes)
     lb_axes_token = LB_REDUCE_AXES.set(overflow_mesh_axes)
     try:

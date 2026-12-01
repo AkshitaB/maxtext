@@ -1387,6 +1387,10 @@ class MoEGeneral(BaseModel):
       False,
       description="Redraw OLMoE3 EMo pool sizes per update, micro-batch, layer and batch shard (oe-planning#142).",
   )
+  emo_resample_shared_across_layers: bool = Field(
+      False,
+      description="With emo_resample_per_step, draw one EMo pool size per document shared by every MoE layer (oe-planning#143).",
+  )
   emo_min_document_expert_pool: int = Field(
       16, description="Smallest EMo training pool size (must be >= num_experts_per_tok)."
   )

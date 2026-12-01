@@ -310,6 +310,9 @@ emo_enabled: false
 # Redraw the EMo pool sizes every update, micro-batch, layer and batch shard (oe-planning#142). Off: the
 # router reuses one key every update and in every layer, so a pool size is a fixed function of a document's start.
 emo_resample_per_step: false
+# With emo_resample_per_step: every MoE layer draws the same pool size for a document (the frozen sampler's
+# layer sharing, without its freezing). Off: each layer draws its own.
+emo_resample_shared_across_layers: false
 emo_min_document_expert_pool: 16
 emo_max_document_expert_pool: 512
 emo_eval_document_expert_pool: 512
