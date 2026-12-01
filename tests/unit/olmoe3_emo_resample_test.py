@@ -21,7 +21,8 @@ stream's counter, so every update and every MoE layer (they share one stream) re
   returns the stream unchanged when off;
 - ``_emo_mask_logits`` folds in the batch-shard index, so shards holding identical rows draw differently;
 - ``train_step`` supplies the optimizer step, and gradient accumulation turns it into ``step * GA + micro-batch``;
-- the sparse decoder layer's routing changes with the draw index and the layer when on, and not when off.
+- the sparse decoder layer's routing changes with the draw index and the layer when on, and not when off;
+- with ``emo_resample_shared_across_layers`` the layer leaves the key: every layer draws the same pool sizes.
 
 Run on CPU with ``XLA_FLAGS=--xla_force_host_platform_device_count=4``.
 """
@@ -88,11 +89,11 @@ class EmoRoutingRngTest(unittest.TestCase):
       cls.layer = OLMoE3DecoderLayer(cls.cfg, mesh, MODEL_MODE_TRAIN, layer_idx=1, rngs=nnx.Rngs(params=0))
     cls.data_mesh = Mesh(np.array(jax.devices()[:4]), ("data",))
 
-  def _key(self, layer, draw, impl="unsafe_rbg"):
+  def _key(self, layer, draw, impl="unsafe_rbg", shared=False):
     rngs = nnx.Rngs(params=jax.random.key(63, impl=impl))
     draw_token, layer_token = moe.EMO_DRAW_INDEX.set(draw), moe.EMO_LAYER_IDX.set(layer)
     try:
-      key, axes = moe.emo_routing_rng(rngs, self.data_mesh, P("data", None, None), None)
+      key, axes = moe.emo_routing_rng(rngs, self.data_mesh, P("data", None, None), None, shared_across_layers=shared)
     finally:
       moe.EMO_DRAW_INDEX.reset(draw_token)
       moe.EMO_LAYER_IDX.reset(layer_token)
@@ -115,6 +116,16 @@ class EmoRoutingRngTest(unittest.TestCase):
         self.assertEqual(len(set(words.values())), len(words), "every (layer, draw) needs its own key")
         again, _, _ = self._key(2, jnp.asarray(17, jnp.int32), impl)
         self.assertEqual(tuple(np.asarray(jax.random.key_data(again)).ravel().tolist()), words[(2, 17)])
+
+  def test_shared_across_layers_keys_on_draw_only(self):
+    def words(layer, draw):
+      key, _, _ = self._key(layer, jnp.asarray(draw, jnp.int32), shared=True)
+      return tuple(np.asarray(jax.random.key_data(key)).ravel().tolist())
+
+    self.assertEqual(len({words(layer, 5) for layer in (1, 2, 3)}), 1, "every layer must share the draw's key")
+    self.assertNotEqual(words(1, 5), words(1, 6))
+    unshared, _, _ = self._key(1, jnp.asarray(5, jnp.int32))
+    self.assertNotEqual(words(1, 5), tuple(np.asarray(jax.random.key_data(unshared)).ravel().tolist()))
 
   def test_batch_shards_draw_differently_only_when_on(self):
     """Four data shards hold identical rows: with the fold their pools differ, without it they are copies."""
@@ -252,6 +263,35 @@ class SparseLayerRoutingTest(unittest.TestCase):
         )
     finally:
       moe.EMO_DRAW_INDEX.reset(token)
+
+
+class SparseLayerSharedAcrossLayersTest(SparseLayerRoutingTest):
+  """emo_resample_shared_across_layers: the same pool sizes in every layer, still redrawn with the draw index."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.cfg = _config(
+        (
+            "sparse_matmul=True",
+            "ici_data_parallelism=4",
+            "ici_fsdp_parallelism=1",
+            "per_device_batch_size=2",
+            "emo_resample_shared_across_layers=True",
+        )
+    )
+    cls.mesh = Mesh(maxtext_utils.create_device_mesh(cls.cfg), cls.cfg.mesh_axes)
+    with cls.mesh:
+      cls.layers = {
+          idx: OLMoE3DecoderLayer(cls.cfg, cls.mesh, MODEL_MODE_TRAIN, layer_idx=idx, rngs=nnx.Rngs(params=0))
+          for idx in (1, 2)
+      }
+    batch, seq = 8, 64
+    cls.x = jax.random.normal(jax.random.PRNGKey(3), (batch, seq, cls.cfg.emb_dim), jnp.float32)
+    cls.seg = _segments(batch)
+    cls.pos = jnp.broadcast_to(jnp.arange(seq), (batch, seq))
+
+  def test_on_varies_with_layer(self):
+    np.testing.assert_array_equal(self._out(1, 10), self._out(2, 10, params_from=1), "layers must share the pools")
 
 
 if __name__ == "__main__":
