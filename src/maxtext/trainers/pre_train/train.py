@@ -61,6 +61,7 @@ from maxtext.utils import elastic_utils
 from maxtext.layers.multi_token_prediction import calculate_mtp_acceptance_rate, calculate_mtp_loss, mtp_acceptance, mtp_losses
 from maxtext.layers.attention_mla import indexer_losses
 from maxtext.layers import moe
+from maxtext.models import olmoe3
 from maxtext.common import checkpointing, profiler
 from maxtext.common.goodput import (
     GoodputEvent,
@@ -121,7 +122,7 @@ def get_first_step(model, state):
 _OLMOE3_ROUTER_Z_LOSS_WEIGHT = 1e-5
 
 
-def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
+def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width=4):
   """``[(global layer index, [1, 4] row)]`` of the router metrics sown by OLMoE3 layers, sorted by layer.
 
   Leaves come back in pytree (key) order, where ``layers_10`` sorts before ``layers_2``, so every row is placed by its
@@ -137,7 +138,7 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
     keys = [str(k.key) if hasattr(k, "key") else str(k.name) for k in path if hasattr(k, "key") or hasattr(k, "name")]
     if not keys or keys[-1] != "olmoe3_router_metrics":
       continue
-    rows = jnp.reshape(val, (-1, 4))
+    rows = jnp.reshape(val, (-1, width))
     block = next((int(k.rsplit("_", 1)[1]) for k in reversed(keys) if re.fullmatch(r"layers_\d+", k)), None)
     sub = next((int(k.rsplit("_", 1)[1]) for k in reversed(keys) if re.fullmatch(r"layer_\d+", k)), None)
     if sub is None:  # unscanned: layers_<i> is the layer
@@ -150,10 +151,10 @@ def _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval):
   return sorted(found, key=lambda item: item[0])
 
 
-def _collect_olmoe3_router_metrics(intermediate_outputs, cycle_interval):
+def _collect_olmoe3_router_metrics(intermediate_outputs, cycle_interval, width=4):
   """``[moe_layers, 4]`` router metrics sown by OLMoE3 layers (lb, router z, load imbalance, global imbalance), one
   row per MoE layer in layer order (`_olmoe3_router_metric_rows`). Returns None if no layer sowed them."""
-  found = _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval)
+  found = _olmoe3_router_metric_rows(intermediate_outputs, cycle_interval, width)
   if not found:
     return None
   return jnp.concatenate([v for _, v in found], axis=0)
@@ -452,7 +453,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   router_metrics = None
   masked_instance_fraction = None
   if getattr(config, "olmoe3_router_metrics", False) and is_train:
-    router_metrics = _collect_olmoe3_router_metrics(intermediate_outputs, config.inhomogeneous_layer_cycle_interval)
+    router_metrics = _collect_olmoe3_router_metrics(
+        intermediate_outputs, config.inhomogeneous_layer_cycle_interval, 4 + olmoe3.emo_pool_probe_width(config)
+    )
     # OLMo-core's "masked instances (%)" (a fraction): rows the repetition filter masked out entirely.
     masked_instance_fraction = jnp.mean(jnp.all(data["targets_segmentation"] == 0, axis=-1).astype(jnp.float32))
 
@@ -840,6 +843,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if router_metrics is not None:
     lb_weight = config.load_balance_loss_weight
     lb, router_z, imbalance, global_imbalance = (router_metrics[:, i] for i in range(4))
+    emo_probe = router_metrics[:, 4:]  # emo_pool_probe: [layers, choices + 2], or no columns
     # Totals as OLMo-core forms them from the per-block values: max over blocks for load imbalance, sum for the
     # rest (its "global load imbalance" total is the sum of the per-block ratios).
     extra_metrics["learning/load_balancing_loss"] = jnp.sum(lb)
@@ -861,6 +865,11 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       extra_metrics[f"{block}/router_z_loss_unscaled"] = router_z[i] / _OLMOE3_ROUTER_Z_LOSS_WEIGHT
       extra_metrics[f"{block}/load_imbalance"] = imbalance[i]
       extra_metrics[f"{block}/global_load_imbalance"] = global_imbalance[i]
+      if emo_probe.shape[1]:
+        for j, size in enumerate(config.emo_document_expert_pool_choices):
+          extra_metrics[f"{block}/emo_pool_share_{size}"] = emo_probe[i, j]
+        extra_metrics[f"{block}/emo_pool_kept_mismatch"] = emo_probe[i, -2]
+        extra_metrics[f"{block}/emo_pool_fingerprint"] = emo_probe[i, -1]
   scalar_metrics = {
       "learning/loss": loss,
       "learning/lm_loss": lm_loss,

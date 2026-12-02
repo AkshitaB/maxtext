@@ -88,6 +88,9 @@ ROUTER_IMBALANCE_ON: contextvars.ContextVar = contextvars.ContextVar("moe_router
 EMO_DRAW_INDEX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_draw_index", default=None)
 EMO_LAYER_IDX: contextvars.ContextVar = contextvars.ContextVar("moe_emo_layer_idx", default=None)
 EMO_BATCH_SHARD_AXES: contextvars.ContextVar = contextvars.ContextVar("moe_emo_batch_shard_axes", default=())
+# emo_pool_probe: a list the decoder layer sets around its MoE call; the EMo mask appends its pool statistics
+# (olmoe3.EMO_POOL_PROBE_WIDTH values) and the routed MoE's load_balance_loss carries them out of the shard_map.
+EMO_POOL_PROBE: contextvars.ContextVar = contextvars.ContextVar("moe_emo_pool_probe", default=None)
 
 
 def emo_routing_rng(rngs, mesh, gate_logits_pspec, forced_routed_experts, shared_across_layers=False):

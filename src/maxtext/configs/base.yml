@@ -313,6 +313,9 @@ emo_resample_per_step: false
 # With emo_resample_per_step: every MoE layer draws the same pool size for a document (the frozen sampler's
 # layer sharing, without its freezing). Off: each layer draws its own.
 emo_resample_shared_across_layers: false
+# Debug: log each MoE layer's applied EMo pool sizes per step (shares per choice, kept != pool, a fingerprint of the
+# drawn table); needs olmoe3_router_metrics and a positive load_balance_loss_weight.
+emo_pool_probe: false
 emo_min_document_expert_pool: 16
 emo_max_document_expert_pool: 512
 emo_eval_document_expert_pool: 512

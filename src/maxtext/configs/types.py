@@ -1391,6 +1391,11 @@ class MoEGeneral(BaseModel):
       False,
       description="With emo_resample_per_step, draw one EMo pool size per document shared by every MoE layer (oe-planning#143).",
   )
+  emo_pool_probe: bool = Field(
+      False,
+      description="Debug: log each MoE layer's applied EMo pool sizes per step (learning/block_XX/emo_pool_*); needs"
+      " olmoe3_router_metrics and a positive load_balance_loss_weight.",
+  )
   emo_min_document_expert_pool: int = Field(
       16, description="Smallest EMo training pool size (must be >= num_experts_per_tok)."
   )
