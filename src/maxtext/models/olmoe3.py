@@ -1472,31 +1472,37 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
     """emo_pool_probe: [share of documents at each pool choice, fraction of tokens with kept experts != pool,
     fingerprint], over the whole batch (summed over the batch-shard axes inside the routed MoE's shard_map).
 
-    The fingerprint is the mean of +-1 hash weights (fixed by batch shard, row and position) over the drawn table's
-    entries at the largest choice: data-independent, so it repeats exactly if a layer reuses another layer's or an
-    earlier update's table (the frozen sampler) and differs otherwise."""
+    The fingerprint hashes the whole drawn table in integer arithmetic: the wrapping uint32 sum of a hash of each
+    entry's (batch shard, row, position) times its choice index + 1, top 24 bits as a fraction in [0, 1). It is
+    data-independent and exact, so it repeats exactly if a layer reuses another layer's or an earlier update's table
+    (the frozen sampler), and two different tables collide with probability ~2^-24."""
     choices = jnp.asarray(self.config.emo_document_expert_pool_choices, dtype=jnp.int32)
     batch, seq_len = draws.shape
     axes = moe.EMO_BATCH_SHARD_AXES.get()
     shard = jax.lax.axis_index(axes) if axes else 0
     idx = (jnp.asarray(shard, jnp.uint32) * jnp.uint32(batch * seq_len)
            + jnp.arange(batch * seq_len, dtype=jnp.uint32).reshape(batch, seq_len))
-    sign = jnp.where(((idx * jnp.uint32(2654435761)) >> 31) == 1, 1.0, -1.0)
+    h = idx * jnp.uint32(2654435761)
+    h = (h ^ (h >> 16)) * jnp.uint32(0x45D9F3B)
+    h = h ^ (h >> 16)
+    code = jnp.argmax(draws[..., None] == choices, axis=-1).astype(jnp.uint32) + jnp.uint32(1)
+    fp = jnp.sum(jax.lax.stop_gradient(h * code), dtype=jnp.uint32)
     first = is_first.astype(jnp.float32)
     kept = jnp.sum(keep, axis=-1)
     sums = jnp.concatenate([
         jnp.sum(first[..., None] * (pool[..., None] == choices).astype(jnp.float32), axis=(0, 1)),  # docs per choice
         jnp.sum(first)[None],
         jnp.sum((kept != pool).astype(jnp.float32))[None],
-        jnp.sum(sign * (draws == choices[-1]).astype(jnp.float32))[None],
         jnp.asarray([batch * seq_len], jnp.float32),
     ])
     sums = jax.lax.stop_gradient(sums)
     if axes:
       sums = jax.lax.psum(sums, axes)
+      fp = jax.lax.psum(fp, axes)
     k = choices.shape[0]
-    docs, tokens = jnp.maximum(sums[k], 1.0), sums[k + 3]
-    return jnp.concatenate([sums[:k] / docs, (sums[k + 1] / tokens)[None], (sums[k + 2] / tokens)[None]])
+    docs, tokens = jnp.maximum(sums[k], 1.0), sums[k + 2]
+    fingerprint = (fp >> 8).astype(jnp.float32) / float(1 << 24)
+    return jnp.concatenate([sums[:k] / docs, (sums[k + 1] / tokens)[None], fingerprint[None]])
 
   @staticmethod
   def _emo_keep_by_threshold(scores, pool, bisect=False):
