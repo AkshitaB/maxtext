@@ -53,6 +53,7 @@ import numpy as np
 from numpy.lib import format as np_format
 
 from maxtext.input_pipeline import multihost_dataloading
+from maxtext.input_pipeline import olmo_mm_loader_state
 from maxtext.input_pipeline.olmo_grain_data_processing import _detect_resumed_step
 from maxtext.utils import max_logging
 
@@ -1122,6 +1123,8 @@ def build_olmo_core_mixture_loader(
     pack_buffer_size: Optional[int] = None,
     num_workers: int = 0,
     batch_prefetch_depth: Optional[int] = None,
+    processes: bool = False,
+    prefetch_max_in_flight: Optional[int] = None,
     seed_offset: int = 0,
 ) -> Tuple[Any, dict[str, Any]]:
   """Build a live ``OLMo-core`` ``MixtureDataLoader`` from a serialized experiment ``config.json``."""
@@ -1148,20 +1151,31 @@ def build_olmo_core_mixture_loader(
     dl_dict["pack_buffer_size"] = int(pack_buffer_size)
   if seed_offset:
     dl_dict["seed"] = int(dl_dict.get("seed", 0)) ^ int(seed_offset)
-  # Keep worker loading in-process or thread-based inside JAX host processes to avoid fork+JAX deadlocks.
-  dl_dict["prefetch_processes"] = False
-  dl_dict["batch_prefetch_process"] = False
+  # Inside a JAX host process the workers stay threads: a fork after the TPU runtime is up deadlocks. The producer
+  # process of _ProducerNpzHostLoader (olmo_mm_producer.py) has no JAX runtime and asks for processes: OLMo-core
+  # forks its batch producer from the caller and the example workers from that (start the ranks one at a time;
+  # filelock refuses a fork while another thread holds a lock).
+  use_processes = bool(processes) and int(num_workers) > 0
+  dl_dict["prefetch_processes"] = use_processes
+  dl_dict["batch_prefetch_process"] = use_processes
   seq_len_cfg = int(dl_dict.get("sequence_length") or 0)
   if int(num_workers) <= 0:
     dl_dict["prefetch_workers"] = 0
     dl_dict["batch_prefetch_depth"] = 0
   else:
     dl_dict["prefetch_workers"] = int(num_workers)
-    default_depth = 0 if seq_len_cfg >= 65536 else min(int(dl_dict.get("batch_prefetch_depth") or 1), 1)
+    if use_processes:
+      default_depth = 2  # the batch producer process needs a depth above 0
+    else:
+      default_depth = 0 if seq_len_cfg >= 65536 else min(int(dl_dict.get("batch_prefetch_depth") or 1), 1)
     dl_dict["batch_prefetch_depth"] = (
         max(0, int(batch_prefetch_depth)) if batch_prefetch_depth is not None else default_depth
     )
     in_flight_cap = max(16, int(num_workers) * 4) if seq_len_cfg >= 65536 else max(32, int(num_workers) * 16)
+    if prefetch_max_in_flight is not None:
+      # The cap is per source group, and a prepared 256K example holds its decoded image patches: with fast process
+      # workers the groups' in-flight examples filled a 404 GB host (2026-11-21). The producer sets this small.
+      in_flight_cap = max(1, int(prefetch_max_in_flight))
     dl_dict["prefetch_max_in_flight"] = min(int(dl_dict.get("prefetch_max_in_flight") or in_flight_cap), in_flight_cap)
 
   ds_cfg = MultimodalMixtureConfig.from_dict(ds_dict)
@@ -1292,7 +1306,11 @@ class _PreExportedNpzHostLoader:
 
 
 class _LiveMixtureHostLoader:
-  """Per-host iterable wrapping ``OLMo-core`` ``MixtureDataLoader`` and converting batches on the fly."""
+  """Per-host iterable wrapping ``OLMo-core`` ``MixtureDataLoader`` and converting batches on the fly.
+
+  ``initial_batch_step`` > 0 resumes: the loader is restored from the newest state saved under
+  ``loader_state_checkpoint_dir``'s run (see olmo_mm_loader_state.py) and only the batches after that state are
+  replayed; with no state, every batch from 0 is replayed. Either way it saves states as it goes."""
 
   def __init__(
       self,
@@ -1318,21 +1336,51 @@ class _LiveMixtureHostLoader:
       seed_offset: int = 0,
       initial_batch_step: int = 0,
       row_slice: Optional[slice] = None,
+      processes: bool = False,
+      batch_prefetch_depth: Optional[int] = None,
+      prefetch_max_in_flight: Optional[int] = None,
+      pack_buffer_size: Optional[int] = None,
+      loader_state_checkpoint_dir: str = "",
   ):
     # Rows of each rank batch this host keeps (None: all). See OLMO_MM_LOADER_WORLD in _make_mm_loader_for_host.
     self._row_slice = row_slice
     global_batch_tokens = int(per_host_batch) * int(shard_count) * int(max_target_length)
-    self._loader, raw_cfg = build_olmo_core_mixture_loader(
-        config_path,
-        work_dir=work_dir,
-        shard_index=shard_index,
-        shard_count=shard_count,
-        path_remap_from=path_remap_from,
-        path_remap_to=path_remap_to,
-        global_batch_tokens=global_batch_tokens,
-        num_workers=num_workers,
-        seed_offset=seed_offset,
+    raw_cfgs = []
+
+    def build():
+      loader, raw = build_olmo_core_mixture_loader(
+          config_path,
+          work_dir=work_dir,
+          shard_index=shard_index,
+          shard_count=shard_count,
+          path_remap_from=path_remap_from,
+          path_remap_to=path_remap_to,
+          global_batch_tokens=global_batch_tokens,
+          pack_buffer_size=pack_buffer_size,
+          num_workers=num_workers,
+          batch_prefetch_depth=batch_prefetch_depth,
+          processes=processes,
+          prefetch_max_in_flight=prefetch_max_in_flight,
+          seed_offset=seed_offset,
+      )
+      raw_cfgs.append(raw)
+      return loader
+
+    # Positioned at initial_batch_step: from a saved loader state when the run has one, else by replaying.
+    self._batches = olmo_mm_loader_state.ResumableBatches(
+        build,
+        start_step=int(initial_batch_step),
+        store=(
+            olmo_mm_loader_state.store_from_env(
+                checkpoint_dir=loader_state_checkpoint_dir, rank=shard_index, world=shard_count
+            )
+            if loader_state_checkpoint_dir
+            else None
+        ),
+        restore=olmo_mm_loader_state.restore_from_env(),
     )
+    self._loader = self._batches.loader
+    raw_cfg = raw_cfgs[-1]
     tm_pad_id = raw_cfg.get("train_module", {}).get("padding_input_token_id")
     if int(padding_input_token_id) >= 0:
       self._padding_input_token_id = int(padding_input_token_id)
@@ -1351,25 +1399,11 @@ class _LiveMixtureHostLoader:
     self._reset_positions = bool(reset_positions_on_segment)
     self._use_loss_weights = bool(use_loss_weights)
 
-    self._iter = iter(self._loader)
-    for _ in range(int(initial_batch_step)):
-      try:
-        next(self._iter)
-      except StopIteration:
-        self._loader.reshuffle()
-        self._iter = iter(self._loader)
-        next(self._iter)
-
   def __iter__(self):
     return self
 
   def __next__(self) -> dict[str, np.ndarray]:
-    try:
-      raw_batch = next(self._iter)
-    except StopIteration:
-      self._loader.reshuffle()
-      self._iter = iter(self._loader)
-      raw_batch = next(self._iter)
+    raw_batch = next(self._batches)
     out = olmo_core_batch_to_maxtext_batch(
         raw_batch,
         max_target_length=self._max_target_length,
@@ -1393,6 +1427,112 @@ class _LiveMixtureHostLoader:
     return out
 
 
+class _ProducerNpzHostLoader:
+  """This host's batches from producer processes (olmo_mm_producer.py), one per loader rank, that run the live
+  loader with process workers and write compact ``.npz`` files into a local directory; see that module for why.
+  Started here with fork and exec (``python -m``), so they have no TPU runtime. One producer per rank keeps each
+  forked worker's inherited heap to one rank's state (host memory: four ranks in one producer reached 370 GB
+  with 64 workers). Each step reads one file per rank (the next step's on a thread, so the reads overlap the
+  step), concatenates them in rank order and deletes them. ``OLMO_MM_PRODUCER=1`` selects this loader."""
+
+  def __init__(
+      self,
+      *,
+      spec: dict[str, Any],
+      per_host_batch: int,
+      max_crops_per_seq: int,
+      max_pooled_patches_per_seq: int,
+      dtype_mm: Any,
+      use_loss_weights: bool,
+  ):
+    import concurrent.futures  # pylint: disable=import-outside-toplevel
+    import subprocess  # pylint: disable=import-outside-toplevel
+    import time  # pylint: disable=import-outside-toplevel
+
+    self._time = time
+    self._subprocess = subprocess
+    self._env = dict(os.environ)
+    self._env["JAX_PLATFORMS"] = "cpu"
+    self._env.pop("OLMO_MM_PRODUCER", None)
+    self._dirs, self._specs, self._procs = [], [], []
+    for rank in spec["ranks"]:
+      rank_dir = os.path.join(spec["out_dir"], f"rank_{int(rank)}")
+      os.makedirs(rank_dir, exist_ok=True)
+      for name in os.listdir(rank_dir):  # a previous attempt's files
+        if name.endswith(".npz") or name.endswith(".tmp"):
+          os.remove(os.path.join(rank_dir, name))
+      rank_spec = dict(spec, ranks=[int(rank)], out_dir=rank_dir)
+      spec_path = os.path.join(rank_dir, "spec.json")
+      with builtins.open(spec_path, "w", encoding="utf-8") as f:
+        json.dump(rank_spec, f)
+      self._dirs.append(rank_dir)
+      self._specs.append(spec_path)
+    # OLMO_MM_PRODUCER_LAZY=1: start the producers at the first batch request, after the checkpoint load and the
+    # compile, instead of here. Their memory (about 70 GiB of workers and in-flight examples for four ranks, plus
+    # the page cache of what they read) then never overlaps the training process's start-up peak (about 200 GiB a
+    # host at 256K, 2026-11-21). Costs the producers' own start-up (about 13 minutes) at step 0.
+    self._lazy = os.environ.get("OLMO_MM_PRODUCER_LAZY", "0") == "1"
+    if not self._lazy:
+      self._start()
+    self._step = int(spec.get("start_step", 0))
+    self._per_host_batch = int(per_host_batch)
+    self._max_crops = int(max_crops_per_seq)
+    self._max_pooled = int(max_pooled_patches_per_seq)
+    self._dtype_mm = dtype_mm
+    self._use_loss_weights = bool(use_loss_weights)
+    self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    self._pending = None
+
+  def _start(self) -> None:
+    for spec_path in self._specs:
+      self._procs.append(
+          self._subprocess.Popen(  # pylint: disable=consider-using-with
+              [sys.executable, "-m", "maxtext.input_pipeline.olmo_mm_producer", "--spec", spec_path], env=self._env
+          )
+      )
+
+  def _load_rank(self, i: int, step: int) -> dict[str, np.ndarray]:
+    path = os.path.join(self._dirs[i], f"batch_{step:07d}.npz")
+    while not os.path.exists(path):
+      rc = self._procs[i].poll()
+      if rc is not None:
+        raise RuntimeError(f"olmo_mm producer for {self._dirs[i]} exited with code {rc} before batch {step} (see its log)")
+      self._time.sleep(0.05)
+    batch = load_maxtext_batch_npz(
+        path,
+        max_crops_per_seq=self._max_crops,
+        max_pooled_patches_per_seq=self._max_pooled,
+        dtype_mm=self._dtype_mm,
+        row_slice=None,
+        use_loss_weights=self._use_loss_weights,
+        include_router_token_mask=True,
+    )
+    os.remove(path)
+    return batch
+
+  def _load(self, step: int) -> dict[str, np.ndarray]:
+    parts = [self._load_rank(i, step) for i in range(len(self._dirs))]
+    if any(set(p) != set(parts[0]) for p in parts):
+      raise ValueError("producer rank batches have different fields")
+    batch = {name: np.concatenate([p[name] for p in parts], axis=0) for name in parts[0]}
+    if batch["inputs"].shape[0] != self._per_host_batch:
+      raise ValueError(f"producer batch {step} has {batch['inputs'].shape[0]} rows, expected {self._per_host_batch}")
+    return batch
+
+  def __iter__(self):
+    return self
+
+  def __next__(self) -> dict[str, np.ndarray]:
+    if self._pending is None:
+      if not self._procs:
+        self._start()
+      self._pending = self._pool.submit(self._load, self._step)
+    batch = self._pending.result()
+    self._step += 1
+    self._pending = self._pool.submit(self._load, self._step)
+    return batch
+
+
 class _MultiRankHostLoader:
   """One host reading several consecutive loader ranks; its batch is their batches concatenated in rank order."""
 
@@ -1412,11 +1552,56 @@ class _MultiRankHostLoader:
     return {name: np.concatenate([p[name] for p in parts], axis=0) for name in parts[0]}
 
 
+class _TrainedRowsHostLoader:
+  """A host's local batch with only its trained rows real: local row i is row take[i] of the inner loader's batch,
+  or zeros where take[i] < 0 (a row past the loss's cutoff, sliced off in loss_fn). The inner loader builds just
+  the trained rows, so no data stream advances for a row that never reaches the loss."""
+
+  def __init__(self, inner, take):
+    self._inner = inner
+    self._take = np.asarray(take, dtype=np.int64)
+    self._real = self._take >= 0
+
+  def __iter__(self):
+    return self
+
+  def __next__(self) -> dict[str, np.ndarray]:
+    batch = next(self._inner)
+    out = {}
+    for name, arr in batch.items():
+      arr = np.asarray(arr)
+      full = np.zeros((len(self._take),) + arr.shape[1:], dtype=arr.dtype)
+      full[self._real] = arr[self._take[self._real]]
+      out[name] = full
+    return out
+
+
+def plan_trained_rows(global_rows, cutoff: int, loader_world: int):
+  """For a host whose local rows land on `global_rows` of a batch the loss cuts at `cutoff` rows: the loader ranks
+  it runs, the rows a rank packs, and for each local row its index in those ranks' concatenated batch (-1: padding).
+
+  Global row g is row g % k of loader rank g // k, k = cutoff / loader_world: the trained batch is the batch a
+  `loader_world`-rank run draws, in its row order, whichever hosts the mesh puts the trained rows on.
+  """
+  if loader_world <= 0 or cutoff % loader_world != 0:
+    raise ValueError(
+        f"OLMO_MM_LOADER_WORLD={loader_world} must divide the {cutoff} rows the loss trains on (unset: one rank a row)."
+    )
+  rows_per_rank = cutoff // loader_world
+  ranks = sorted({g // rows_per_rank for g in global_rows if g < cutoff})
+  position = {rank: j for j, rank in enumerate(ranks)}
+  take = [
+      position[g // rows_per_rank] * rows_per_rank + g % rows_per_rank if g < cutoff else -1 for g in global_rows
+  ]
+  return ranks, rows_per_rank, take
+
+
 def _make_mm_loader_for_host(
     config,
     *,
     process_indices: List[int],
     is_eval: bool = False,
+    global_mesh=None,
 ):
   this_proc = jax.process_index()
   shard_index = process_indices.index(this_proc)
@@ -1467,7 +1652,26 @@ def _make_mm_loader_for_host(
   row_slice = None
   host_ranks = None
   loader_world = int(os.environ.get("OLMO_MM_LOADER_WORLD", "0") or 0)
-  if loader_world > 0 and loader_world != shard_count:
+  # per_device_batch_size < 1: every device loads a row and the loss keeps the first `cutoff`. A loading host can
+  # own rows on both sides of the cutoff; build only its trained rows (the others are zeros), with the loader ranks
+  # laid out over the trained rows. Before this the host filled all its rows from the stream and the loss dropped
+  # some (allenai/oe-planning#144: 32 hosts x 4 ranks = 128 rows built, 96 trained).
+  take = None
+  cutoff = config.global_batch_size_to_eval_on if is_eval else config.global_batch_size_to_train_on
+  if cutoff < global_load:
+    if global_mesh is None:
+      raise ValueError("olmo_mm with per_device_batch_size < 1 needs the mesh to find the rows the loss trains on.")
+    global_rows = multihost_dataloading.local_global_rows(global_mesh, global_load)
+    if len(global_rows) != per_host_batch:
+      raise ValueError(f"host owns {len(global_rows)} rows of the global batch, expected {per_host_batch}")
+    host_ranks, rows_per_rank, take = plan_trained_rows(global_rows, cutoff, loader_world or cutoff)
+    shard_count, per_host_batch = loader_world or cutoff, rows_per_rank
+    max_logging.log(
+        f"OLMo MM trained rows: host shard {shard_index}/{len(process_indices)} builds "
+        f"{sum(t >= 0 for t in take)} of its {len(take)} rows (the loss drops the others), global rows "
+        f"{[g for g in global_rows if g < cutoff]}, loader ranks {host_ranks} of {shard_count}, {rows_per_rank} rows a rank."
+    )
+  elif loader_world > 0 and loader_world != shard_count:
     if shard_count % loader_world == 0:
       hosts_per_rank = shard_count // loader_world
       row_start = (shard_index % hosts_per_rank) * per_host_batch
@@ -1498,8 +1702,14 @@ def _make_mm_loader_for_host(
       f"per_host_batch={per_host_batch} seq={config.max_target_length} crops={n_crops} pooled={n_pooled} "
       f"resumed_step={resumed_step}"
   )
+  # Where the loader's saved positions live (olmo_mm_loader_state.py); empty turns them off (eval, no checkpoints).
+  loader_state_checkpoint_dir = ""
+  if not is_eval and getattr(config, "enable_checkpointing", False):
+    loader_state_checkpoint_dir = getattr(config, "checkpoint_dir", "") or ""
+
   def build_live(rank):
     return _LiveMixtureHostLoader(
+      loader_state_checkpoint_dir=loader_state_checkpoint_dir,
       row_slice=row_slice,
       config_path=cfg_path,
       work_dir=work_dir,
@@ -1523,14 +1733,71 @@ def _make_mm_loader_for_host(
       initial_batch_step=resumed_step,
     )
 
-  if host_ranks is None:
-    return build_live(shard_index)
-  return _MultiRankHostLoader([build_live(rank) for rank in host_ranks])
+  if os.environ.get("OLMO_MM_PRODUCER", "0") == "1":
+    # The live loader in a producer process with process workers (olmo_mm_producer.py); this process only reads
+    # its files. The training process does not build the loader, so the loading hosts reach the checkpoint load's
+    # barrier with the others.
+    ranks = [shard_index] if host_ranks is None else list(host_ranks)
+    base = os.environ.get("OLMO_MM_PRODUCER_DIR", "/dev/shm/olmo_mm_batches")
+    spec = {
+        "out_dir": os.path.join(base, "eval" if is_eval else "train"),
+        "ranks": ranks,
+        "ahead": int(os.environ.get("OLMO_MM_PRODUCER_AHEAD", "4")),
+        "start_step": resumed_step,
+        "live_kwargs": dict(
+            config_path=cfg_path,
+            work_dir=work_dir,
+            shard_count=shard_count,
+            per_host_batch=per_host_batch,
+            max_target_length=int(config.max_target_length),
+            max_crops_per_seq=n_crops,
+            max_pooled_patches_per_seq=n_pooled,
+            n_patches_per_crop=n_patches,
+            patch_dim=patch_dim,
+            pool_size=pool_size,
+            dtype_mm=str(jnp.dtype(config.dtype_mm)),
+            reset_positions_on_segment=bool(getattr(config, "olmo_reset_positions_on_segment", True)),
+            padding_input_token_id=int(getattr(config, "olmo_mm_padding_input_token_id", -1)),
+            use_loss_weights=use_loss_weights,
+            path_remap_from=getattr(config, "olmo_path_remap_from", "") or "",
+            path_remap_to=getattr(config, "olmo_path_remap_to", "") or "",
+            num_workers=int(os.environ.get("OLMO_MM_PRODUCER_WORKERS", "48")),
+            processes=True,
+            batch_prefetch_depth=int(os.environ.get("OLMO_MM_PRODUCER_DEPTH", "2")),
+            prefetch_max_in_flight=int(os.environ.get("OLMO_MM_PRODUCER_IN_FLIGHT", "4")),
+            # The packer's buffer of prepared examples, each with its decoded image patches at 256K; the GPU
+            # config's 1,536 a rank is sized for one rank per GPU on a 2 TB node. Unset: the config's value.
+            pack_buffer_size=(
+                int(os.environ["OLMO_MM_PRODUCER_PACK_BUFFER"]) if os.environ.get("OLMO_MM_PRODUCER_PACK_BUFFER") else None
+            ),
+            seed_offset=0x1F1F1F1F if is_eval else 0,
+            initial_batch_step=resumed_step,
+            loader_state_checkpoint_dir=loader_state_checkpoint_dir,
+            row_slice=[row_slice.start, row_slice.stop] if row_slice is not None else None,
+        ),
+    }
+    max_logging.log(
+        f"OLMo MM producer process: ranks {ranks} of {shard_count}, {spec['live_kwargs']['num_workers']} process "
+        f"workers a rank, {spec['ahead']} batches ahead in {spec['out_dir']}"
+    )
+    loader = _ProducerNpzHostLoader(
+        spec=spec,
+        per_host_batch=len(ranks) * per_host_batch,
+        max_crops_per_seq=n_crops,
+        max_pooled_patches_per_seq=n_pooled,
+        dtype_mm=config.dtype_mm,
+        use_loss_weights=use_loss_weights,
+    )
+  elif host_ranks is None:
+    loader = build_live(shard_index)
+  else:
+    loader = _MultiRankHostLoader([build_live(rank) for rank in host_ranks])
+  return loader if take is None else _TrainedRowsHostLoader(loader, take)
 
 
 def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
   """Train iterator for ``dataset_type=olmo_mm``."""
-  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=False)
+  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=False, global_mesh=global_mesh)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,
@@ -1541,7 +1808,7 @@ def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
 
 def make_olmo_mm_eval_iterator(config, global_mesh, process_indices):
   """Eval iterator for ``dataset_type=olmo_mm``."""
-  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=True)
+  loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=True, global_mesh=global_mesh)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,
